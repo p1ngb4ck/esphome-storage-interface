@@ -151,7 +151,7 @@ button:
 
 ## Branches
 
-One branch per change; `main` contains every branch. Base: ESPHome `dev` at `a5a75738ad`.
+One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994a87176f`.
 
 | Branch | Change | Chips | Needs |
 |---|---|---|---|
