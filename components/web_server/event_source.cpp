@@ -88,11 +88,6 @@ bool AsyncEventSource::loop() {
   return this->sessions_ != nullptr || this->pending_sessions_.load(std::memory_order_acquire) != nullptr;
 }
 
-void AsyncEventSource::relist() {
-  for (auto *ses = this->sessions_; ses != nullptr; ses = ses->next_)
-    ses->relist_();
-}
-
 void AsyncEventSource::adopt_pending_sessions_main_loop_() {
   AsyncEventSourceResponse *incoming = this->take_pending_();
   while (incoming != nullptr) {
@@ -134,8 +129,6 @@ void AsyncEventSource::deferrable_send_state(void *source, message_generator_t *
 
 // Network context only. start_session_main_loop_() sends the greeting and starts the iterator.
 AsyncEventSourceResponse::AsyncEventSourceResponse(WebServer *ws) : web_server_(ws), entities_iterator_(this) {}
-
-void AsyncEventSourceResponse::relist_() { this->entities_iterator_.begin(this->web_server_->include_internal_); }
 static_assert(web_server_base::stream_head_iov_count(SSE_HEADERS_COUNT + WEB_SERVER_DEFAULT_HEADERS_COUNT) <=
                   web_server_base::STREAM_HEAD_MAX_IOV,
               "the event stream head must go out in one write");

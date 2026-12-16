@@ -63,7 +63,6 @@ class AsyncEventSourceResponse : public web_server_base::AsyncStreamResponse {
 
   // Main-loop only: sends initial ping/config/sorting_groups, starts entity iterator.
   void start_session_main_loop_();
-  void relist_();
 
   void deq_push_back_with_dedup_(void *source, message_generator_t *message_generator);
   void process_deferred_queue_();
@@ -152,7 +151,6 @@ class AsyncEventSource {
   /// Returns true if there are sessions remaining (including pending cleanup).
   bool loop();
   bool empty() const { return this->sessions_ == nullptr; }
-  void relist();
 
  protected:
   // Cold path: move sessions from the pending list into sessions_ and greet each one.
