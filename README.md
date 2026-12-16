@@ -52,17 +52,17 @@ Use your board's pins (or your Wi-Fi). A driver registers a storage, e.g. `sd_st
 
 ## Catalog
 - Components (owner here):
-  - `storage`: [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/esphome/components/storage),
+  - `storage`: [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/components/storage),
     [configuration](CONFIGURATION.md#storage), [actions](CONFIGURATION.md#actions-and-conditions),
     [ISO images](CONFIGURATION.md#iso-images)
   - `web_server`:
-    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/esphome/components/web_server),
+    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/components/web_server),
     [configuration](CONFIGURATION.md#web_server-file-api-raw-api-file-browser)
   - `web_server_idf`:
-    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/esphome/components/web_server_idf),
+    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/components/web_server_idf),
     [configuration](CONFIGURATION.md#web_server_idf)
   - `esp32` change (exFAT, FAT volumes; owner of `esp32` is esphome-esp32-platform):
-    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/esphome/components/esp32),
+    [folder](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main/components/esp32),
     [configuration](CONFIGURATION.md#esp32-exfat)
 - Branches:
   - [`main`](https://github.com/p1ngb4ck/esphome-storage-interface/tree/main): the whole topic
@@ -194,7 +194,7 @@ thank you for such a complete widget. Everyone this project builds on:
 
 ## Branch structure
 
-Each `pr/` branch holds one part of this topic on top of upstream and says in its `BRANCH.md` what it is based on.
+Every branch holds only this topic's components in `components/` (for `external_components`); the ESPHome core and every other component come from the installed ESPHome or from the topic repos named above. Each `pr/` branch holds one part of this topic and says in its `BRANCH.md` what it is based on.
 `main` holds all of them.
 
 | Branch | Based on |
