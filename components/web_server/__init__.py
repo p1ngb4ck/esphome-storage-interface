@@ -773,6 +773,18 @@ def _final_validate(config: ConfigType) -> None:
 FINAL_VALIDATE_SCHEMA = _final_validate
 
 
+ENTITY_TABLE_WRAP_SCRIPT = (
+    "<script>customElements.whenDefined('esp-entity-table').then(()=>{"
+    "const s=new CSSStyleSheet();"
+    "s.replaceSync('.entity-row>:nth-child(3){min-width:0;overflow-wrap:anywhere}');"
+    "customElements.get('esp-entity-table').elementStyles.push(s);"
+    "const a=document.querySelector('esp-app');"
+    "(a&&a.shadowRoot?a.shadowRoot.querySelectorAll('esp-entity-table'):[]).forEach(t=>{"
+    "if(t.shadowRoot)t.shadowRoot.adoptedStyleSheets=[...t.shadowRoot.adoptedStyleSheets,s];});"
+    "})</script>"
+)
+
+
 def build_index_html(config: ConfigType) -> str:
     html = "<!DOCTYPE html><html><head><meta charset=UTF-8><link rel=icon href=data:>"
     css_include = config.get(CONF_CSS_INCLUDE)
@@ -785,6 +797,8 @@ def build_index_html(config: ConfigType) -> str:
     if js_include:
         html += "<script type=module src=/0.js></script>"
     html += "<esp-app></esp-app>"
+    if config[CONF_VERSION] == 3:
+        html += ENTITY_TABLE_WRAP_SCRIPT
     if (browser := config.get(CONF_FILE_BROWSER)) is not None:
         if browser.get(CONF_VARIANT) == BROWSER_ADVANCED:
             # Only the scripts go here. The adapter builds the card and mounts it into the v3
