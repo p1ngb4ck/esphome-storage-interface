@@ -4,14 +4,15 @@
 #include <cstring>
 
 #include "esphome/components/storage/storage.h"
+#include "esphome/components/web_server/web_server.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 namespace esphome {
-namespace web_server {
+namespace web_file_browser {
 
-static const char *const TAG = "web_server.file_explorer";
+static const char *const TAG = "web_file_browser";
 
 // How often a storage-backed asset is retried while its storage is not mounted yet. Long
 // enough that a card that never appears costs nothing, short enough that a card inserted by
@@ -24,6 +25,10 @@ static constexpr size_t READ_CHUNK = 4096;
 
 
 void FileExplorerAssets::setup() {
+  if (this->web_server_ != nullptr && this->tab_.id != nullptr)
+    this->web_server_->add_tab(&this->tab_);
+  if (this->file_api_ != nullptr && this->asset_count_ != 0)
+    this->file_api_->add_asset_source(this);
   bool all = true;
   for (size_t i = 0; i < this->asset_count_; i++) {
     Asset &a = this->assets_[i];
@@ -236,6 +241,18 @@ const FileExplorerAssets::Asset *FileExplorerAssets::find(StringRef url) const {
   return nullptr;
 }
 
+bool FileExplorerAssets::find_asset(StringRef url, web_file_api::WebAsset &asset) const {
+  const Asset *found = this->find(url);
+  if (found == nullptr)
+    return false;
+  asset.data = found->psram;
+  asset.size = found->len;
+  asset.content_type = found->content_type;
+  asset.gzipped = found->gzipped;
+  asset.storage_path = found->flash == nullptr ? found->storage_path : nullptr;
+  return true;
+}
+
 void FileExplorerAssets::dump_config() {
   ESP_LOGCONFIG(TAG, "File explorer assets:");
   for (size_t i = 0; i < this->asset_count_; i++) {
@@ -245,7 +262,7 @@ void FileExplorerAssets::dump_config() {
   }
 }
 
-}  // namespace web_server
-}  // namespace esphome
+}
+}
 
 #endif  // USE_WEBSERVER_FILE_EXPLORER && USE_ESP_IDF

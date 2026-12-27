@@ -5,8 +5,11 @@ Every option of the components and changes in this repository. The first steps a
 - [`storage`](#storage)
 - [Actions and conditions](#actions-and-conditions)
 - [ISO images](#iso-images)
-- [`esp32`: exFAT](#esp32-exfat)
-- [`web_server`: file API, raw API, file browser](#web_server-file-api-raw-api-file-browser)
+- [exFAT](#exfat)
+- [`web_server`](#web_server): HTTPS, raw API
+- [`web_file_api`](#web_file_api)
+- [`web_file_browser`](#web_file_browser)
+- [`webdav_server`](#webdav_server)
 
 ## `storage`
 
@@ -196,7 +199,9 @@ storage:
 
 Both actions take `on_complete`. An image is read through the worker, read-only.
 
-## `esp32`: exFAT
+## exFAT
+
+An option of `esp32` in [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform).
 
 ```yaml
 esp32:
@@ -215,13 +220,42 @@ With exFAT on, drivers that mount FAT media (`sd_storage`, `usb_storage`) get th
 together with the driver's `format_on_mismatch`). Without `enable_exfat` the option does not exist and every medium
 is FAT32. The number of FAT volumes follows the configured mounts.
 
-## `web_server`: file API, raw API, file browser
+## `web_server`
 
-Needs `web_server: version: 3` on ESP-IDF.
+The options of ESPHome's web server and these:
 
-### `file_api`
+### HTTPS
 
-HTTP endpoints under `/files/` for every path storage: `storages`, `list`, `stat`, `download`, `upload`, `mkdir`,
+ESP32, needs a `cert_store:` block ([esphome-cert-store](https://github.com/p1ngb4ck/esphome-cert-store)).
+
+| Option | Default | Description |
+|---|---|---|
+| `tls_certificate` | `""` | Name of the certificate and key in the store of `cert_store`; empty = no HTTPS. |
+| `tls_port` | `443` | Port of the HTTPS server. |
+| `tls_max_sessions` | `4` | HTTPS connections at once, 1-4. |
+
+```yaml
+cert_store:
+
+web_server:
+  version: 3
+  tls_certificate: device
+```
+
+`auth:` may have an empty `username` and `password` on ESP32: the login can then be set at runtime.
+
+### `raw_api`
+
+Byte access over HTTP to a raw storage.
+
+| Option | Default | Description |
+|---|---|---|
+| `device_id` | - | The raw storage. |
+| `enable_write` | `true` | Writes and erases; `false` = read-only. |
+
+## `web_file_api`
+
+Needs `web_server: version: 3` on ESP-IDF. HTTP endpoints under `/files/` for every path storage: `storages`, `list`, `stat`, `download`, `upload`, `mkdir`,
 `copy`, `move`, `delete`, `mount`, `unmount`, `format`, `job` (progress of a copy / move), `changes` (folders changed
 since a sequence number).
 
@@ -237,40 +271,54 @@ since a sequence number).
 | `enable_unmount` | `true` | Unmounting / ejecting. |
 | `enable_format` | `false` | Formatting. |
 
-### `raw_api`
+## `web_file_browser`
 
-Byte access over HTTP to a raw storage.
-
-| Option | Default | Description |
-|---|---|---|
-| `device_id` | - | The raw storage. |
-| `enable_write` | `true` | Writes and erases; `false` = read-only. |
-
-### `file_browser`
-
-A file manager page at `/files/`, on top of `file_api`.
+A file manager as a tab of the web server's page. Needs `web_file_api:`.
 
 | Option | Default | Description |
 |---|---|---|
-| `variant` | `simple` | `simple` (built in, small) or `advanced` (js-fileexplorer: drag and drop, multi-select, text editor, live view of log files). |
+| `variant` | `simple` | `simple` (built in, small) or `advanced` (js-fileexplorer: drag and drop, multi-select, text editor, live view of log files; needs `psram:`). |
 | `asset_source` | `flash` | `advanced` only: the widget's files from the firmware (`flash`) or from a storage (`storage`, smaller firmware). |
 | `asset_path` | `/sdcard/file-explorer` | Folder of the widget's files with `asset_source: storage`. |
 | `text_file_formats` | `[.txt, .log]` | `advanced` only: extensions opened in the editor and followed live. |
 | `actions_as_icons` | `false` | Actions as icons instead of labelled buttons. |
-| `change_poll_interval` | `5s` | How often an open browser page asks for changed folders. |
+| `change_poll_interval` | `5s` | How often an open browser page asks for changed folders; `0s` = never. |
 
 ```yaml
 web_server:
   version: 3
-  file_api:
-    enable_format: true
-  file_browser:
-    variant: advanced
-    asset_source: storage
-    asset_path: /sdcard/file-explorer
-    text_file_formats: [.txt, .log, .yaml]
+
+web_file_api:
+  enable_format: true
+
+web_file_browser:
+  variant: advanced
+  asset_source: storage
+  asset_path: /sdcard/file-explorer
+  text_file_formats: [.txt, .log, .yaml]
 ```
 
-### `web_server_idf`
+The former keys `web_server: file_api:` and `web_server: file_browser:` still work and load these components; use one
+form, not both.
 
-Uploads are multipart; large uploads are streamed to the storage through the worker. No options of its own.
+## `webdav_server`
+
+The storages as a WebDAV drive on the web server's port. ESP-IDF; needs `web_file_api:` and `network_services:`
+([esphome-network](https://github.com/p1ngb4ck/esphome-network)). The web server's `auth:` guards it.
+
+| Option | Default | Description |
+|---|---|---|
+| `url_prefix` | `/webdav` | Address of the drive on the device. |
+| `root` | `/` | The folder it serves, a storage path such as `/sdcard`; `/` = every storage. |
+
+```yaml
+web_server:
+  version: 3
+
+web_file_api:
+
+network_services:
+
+webdav_server:
+  root: /sdcard
+```

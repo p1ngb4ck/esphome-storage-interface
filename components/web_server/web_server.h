@@ -13,21 +13,19 @@
 #include "esphome/core/entity_includes.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/progmem.h"
-#include "esphome/core/string_ref.h"
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
 
-#include <array>
+#include <atomic>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
-#if USE_WEBSERVER_VERSION >= 2
 extern const uint8_t ESPHOME_WEBSERVER_INDEX_HTML[] PROGMEM;
 extern const size_t ESPHOME_WEBSERVER_INDEX_HTML_SIZE;
-#endif
 
 #ifdef USE_WEBSERVER_CSS_INCLUDE
 extern const uint8_t ESPHOME_WEBSERVER_CSS_INCLUDE[] PROGMEM;
@@ -39,14 +37,16 @@ extern const uint8_t ESPHOME_WEBSERVER_JS_INCLUDE[] PROGMEM;
 extern const size_t ESPHOME_WEBSERVER_JS_INCLUDE_SIZE;
 #endif
 
-#ifdef USE_WEBSERVER_FILE_BROWSER
-// See file_api.h — declared here as well so main.cpp (which always includes this header)
-// gives the codegen-emitted constexpr definition external linkage.
-extern const uint8_t ESPHOME_WEBSERVER_FILE_BROWSER_JS[] PROGMEM;
-extern const size_t ESPHOME_WEBSERVER_FILE_BROWSER_JS_SIZE;
+#ifdef USE_ESP32
+namespace esphome::cert_store {
+class CertStore;
+}
 #endif
 
 namespace esphome::web_server {
+
+struct WebTab;
+using GroupSend = bool (*)(void *session, const char *message, size_t length);
 
 // Every platform cuts a log event here: nothing a browser log view needs is longer, and it bounds
 // the tail a stalled client keeps.
@@ -97,22 +97,15 @@ struct UrlMatch {
 };
 
 #ifdef USE_WEBSERVER_SORTING
-/// A sorting group from the config
+struct SortingComponents {
+  float weight;
+  uint64_t group_id;
+};
+
 struct SortingGroup {
-  ProgmemStringRef name;
+  std::string name;
   float weight;
 };
-
-/// The sorting of one entity; group is nullptr when the entity has no group
-struct SortingEntity {
-  const EntityBase *entity;
-  const SortingGroup *group;
-  float weight;
-};
-
-// Flash tables emitted by codegen; every field is a 32-bit word or made of them, so ESP8266 reads them directly
-extern const std::array<SortingGroup, WEBSERVER_SORTING_GROUP_COUNT> SORTING_GROUPS;
-extern const std::array<SortingEntity, WEBSERVER_SORTING_ENTITY_COUNT> SORTING_ENTITIES;
 #endif
 
 enum JsonDetail { DETAIL_ALL, DETAIL_STATE };
@@ -129,22 +122,6 @@ enum JsonDetail { DETAIL_ALL, DETAIL_STATE };
 class WebServer final : public Component, public AsyncWebHandler {
  public:
   WebServer(web_server_base::WebServerBase *base);
-
-#if USE_WEBSERVER_VERSION == 1
-  /** Set the URL to the CSS <link> that's sent to each client. Defaults to
-   * https://oi.esphome.io/v1/webserver-v1.min.css
-   *
-   * @param css_url The url to the web server stylesheet.
-   */
-  void set_css_url(const char *css_url) { this->css_url_ = css_url; }
-
-  /** Set the URL to the script that's embedded in the index page. Defaults to
-   * https://oi.esphome.io/v1/webserver-v1.min.js
-   *
-   * @param js_url The url to the web server script.
-   */
-  void set_js_url(const char *js_url) { this->js_url_ = js_url; }
-#endif
 
 #ifdef USE_WEBSERVER_CSS_INCLUDE
   /** Set local path to the script that's embedded in the index page. Defaults to
@@ -173,6 +150,12 @@ class WebServer final : public Component, public AsyncWebHandler {
    * @param expose_log.
    */
   void set_expose_log(bool expose_log) { this->expose_log_ = expose_log; }
+#ifdef USE_ESP32
+  void set_tls_certificate(const char *name);
+  void set_tls_port(uint16_t port) { this->tls_port_ = port; }
+  void set_tls_max_sessions(uint8_t sessions) { this->tls_max_sessions_ = sessions; }
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
+#endif
 
   // ========== INTERNAL METHODS ==========
   // (In most use cases you won't need these)
@@ -184,6 +167,32 @@ class WebServer final : public Component, public AsyncWebHandler {
 
 #ifdef USE_LOGGER
   void on_log(uint8_t level, const char *tag, const char *message, size_t message_len);
+#endif
+  void send_event(const char *event, const char *message, size_t length);
+  bool send_sorting_groups(GroupSend send, void *session);
+  bool lists_entity(const EntityBase *entity) const {
+#ifdef USE_WEBSERVER_TABS
+#ifdef USE_DEVICES
+    if (entity->get_device() != nullptr)
+      return true;
+#endif
+    return this->config_holder_ == nullptr || entity->get_entity_category() != ENTITY_CATEGORY_CONFIG;
+#else
+    return true;
+#endif
+  }
+  void set_index_page(const uint8_t *page, size_t size) {
+    this->index_page_ = page;
+    this->index_page_size_ = size;
+  }
+#ifdef USE_WEBSERVER_TABS
+  void set_tabs_script(const uint8_t *script, size_t size) {
+    this->tabs_script_ = script;
+    this->tabs_script_size_ = size;
+  }
+  void set_tab_strip(bool strip) { this->tab_strip_ = strip; }
+  void add_tab(WebTab *tab);
+  void hold_config_entities(const void *holder);
 #endif
 
   /// MQTT setup priority.
@@ -443,11 +452,34 @@ class WebServer final : public Component, public AsyncWebHandler {
   /// This web handle is not trivial.
   bool isRequestHandlerTrivial() const override;  // NOLINT(readability-identifier-naming)
 
+#ifdef USE_WEBSERVER_SORTING
+  void add_entity_config(EntityBase *entity, float weight, uint64_t group);
+  void add_sorting_group(uint64_t group_id, const std::string &group_name, float weight);
+
+  std::map<EntityBase *, SortingComponents> sorting_entities_;
+  std::map<uint64_t, SortingGroup> sorting_groups_;
+#endif
+
   bool include_internal_{false};
 
  protected:
   // Declared here so it packs into the padding after include_internal_
   bool expose_log_{true};
+  const uint8_t *index_page_{nullptr};
+  size_t index_page_size_{0};
+#ifdef USE_ESP32
+  void tls_start_();
+  void tls_read_(bool key);
+  void tls_loaded_(bool key, bool ok, bool busy, char *pem, size_t len);
+  void tls_release_();
+  cert_store::CertStore *cert_store_{nullptr};
+  char *tls_cert_pem_{nullptr};
+  size_t tls_cert_len_{0};
+  char tls_name_[32]{};
+  uint16_t tls_port_{443};
+  uint8_t tls_max_sessions_{4};
+  bool tls_reading_{false};
+#endif
 
   // Out of line so the per-domain update callbacks stay small
   // source stays the concrete entity pointer, since the generators cast it back to that type
@@ -532,15 +564,34 @@ class WebServer final : public Component, public AsyncWebHandler {
   web_server_base::CaptiveDNS dns_;
 #endif
 
-#if USE_WEBSERVER_VERSION == 1
-  const char *css_url_{nullptr};
-  const char *js_url_{nullptr};
-#endif
 #ifdef USE_WEBSERVER_CSS_INCLUDE
   const char *css_include_{nullptr};
 #endif
 #ifdef USE_WEBSERVER_JS_INCLUDE
   const char *js_include_{nullptr};
+#endif
+#ifdef USE_WEBSERVER_SORTING
+  static const char *config_group_(void *server, const EntityBase *entity);
+#endif
+#ifdef USE_WEBSERVER_TABS
+  void handle_tabs_request_(AsyncWebServerRequest *request, const char *url);
+  WebTab *tabs_{nullptr};
+  const uint8_t *tabs_script_{nullptr};
+  size_t tabs_script_size_{0};
+  const void *config_holder_{nullptr};
+  struct TabRequest {
+    TaskHandle_t waiter;
+    const char *url;
+    bool list;
+    char *text;
+    size_t text_size;
+    const WebTab *found;
+    std::atomic<bool> done;
+    TabRequest *next;
+  };
+  void serve_tab_request_();
+  std::atomic<TabRequest *> tab_request_{nullptr};
+  bool tab_strip_{true};
 #endif
 
  private:
@@ -608,11 +659,42 @@ class WebServer final : public Component, public AsyncWebHandler {
 #ifdef USE_WATER_HEATER
   void water_heater_json_(water_heater::WaterHeater *obj, JsonDetail start_config, json::JsonBuilder &builder);
 #endif
+#if defined(USE_INFRARED) || defined(USE_RADIO_FREQUENCY)
+  /// GET and POST '/<domain>/<id>/transmit' of infrared and radio_frequency entities, which differ only in the
+  /// name and setter of the frequency parameter
+  template<auto SET_FREQUENCY, typename Entities>
+  void handle_ir_rf_request_(AsyncWebServerRequest *request, const UrlMatch &match, const Entities &entities,
+                             ParamNameType frequency_param);
+  struct IrRfTransmitArgs {
+#ifdef USE_ESP32
+    // arg() returns its own copy on ESP-IDF, so the payload is taken over instead of copied again
+    std::string data;
+    std::string take_data() { return std::move(this->data); }
+    bool has_data() const { return !this->data.empty(); }
+#else
+    // Points into the request's argument, valid until the handler returns
+    const char *data{};
+    size_t data_len{};
+    std::string take_data() const { return {this->data, this->data_len}; }
+    bool has_data() const { return this->data_len != 0; }
+#endif
+    optional<uint32_t> frequency;
+    uint32_t repeat_count{};
+  };
+  using IrRfJsonFn = void (*)(WebServer *, ir_rf_base::IrRfEntity *, JsonDetail, json::JsonBuilder &);
+  /// Answers a request for a matched entity; returns true, after answering 200, when the caller must queue the
+  /// transmit described by args
+  bool ir_rf_request_(AsyncWebServerRequest *request, const UrlMatch &match, bool action_is_empty,
+                      ir_rf_base::IrRfEntity *obj, ParamNameType frequency_param, IrRfTransmitArgs &args,
+                      IrRfJsonFn json_fn);
+  JsonObject ir_rf_common_json_(ir_rf_base::IrRfEntity *obj, ProgmemStr domain, JsonDetail start_config,
+                                json::JsonBuilder &builder);
+#endif
 #ifdef USE_INFRARED
-  void infrared_json_(infrared::Infrared *obj, JsonDetail start_config, json::JsonBuilder &builder);
+  void ir_rf_json_(infrared::Infrared *obj, JsonDetail start_config, json::JsonBuilder &builder);
 #endif
 #ifdef USE_RADIO_FREQUENCY
-  void radio_frequency_json_(radio_frequency::RadioFrequency *obj, JsonDetail start_config, json::JsonBuilder &builder);
+  void ir_rf_json_(radio_frequency::RadioFrequency *obj, JsonDetail start_config, json::JsonBuilder &builder);
 #endif
 #ifdef USE_UPDATE
   void update_json_(update::UpdateEntity *obj, JsonDetail start_config, json::JsonBuilder &builder);

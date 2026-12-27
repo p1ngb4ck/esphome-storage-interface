@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
 import gzip
-import json
 import logging
 from pathlib import Path
 import re
 from typing import Any
 
 import esphome.codegen as cg
-from esphome.components import storage, web_server_base, web_server_idf
-from esphome.components.esp32 import add_idf_component
+from esphome.components import cert_store, storage, web_server_base, web_server_idf
 from esphome.components.json import enable_arena
-from esphome.components.logger import request_log_listener
 from esphome.components.web_server_base import (
     CONF_WEB_SERVER_BASE_ID,
     MAX_ORIGIN_LENGTH,
@@ -49,6 +45,7 @@ from esphome.const import (  # noqa: F401
     CONF_USERNAME,
     CONF_VERSION,
     CONF_WEB_SERVER,
+    CONF_WEB_SERVER_ID,
     CONF_WIFI,
     PLATFORM_BK72XX,
     PLATFORM_ESP32,
@@ -57,16 +54,9 @@ from esphome.const import (  # noqa: F401
     PLATFORM_RP2,
     PLATFORM_RTL87XX,
 )
-from esphome.core import (
-    CORE,
-    ID,
-    CoroPriority,
-    EsphomeError,
-    core_data_accessor,
-    coroutine_with_priority,
-)
+from esphome.core import CORE, ID, CoroPriority, coroutine_with_priority
 from esphome.core.entity_helpers import WEBSERVER_SORTING_SCHEMA  # noqa: F401
-from esphome.cpp_generator import MockObj, UnaryOpExpression
+from esphome.cpp_generator import MockObj
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
@@ -74,6 +64,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 DOMAIN = "web_server"
+
+ADDITIONS = (
+    "web_file_api",
+    "web_file_browser",
+)
 
 AUTH_TYPE_BASIC = "basic"
 AUTH_TYPE_DIGEST = "digest"
@@ -101,53 +96,17 @@ CONF_VARIANT = "variant"
 CONF_ASSET_SOURCE = "asset_source"
 CONF_ASSET_PATH = "asset_path"
 CONF_TEXT_FILE_FORMATS = "text_file_formats"
+CONF_TLS_CERTIFICATE = "tls_certificate"
+CONF_TLS_PORT = "tls_port"
+CONF_TLS_MAX_SESSIONS = "tls_max_sessions"
+CONF_CERT_STORE_ID = "cert_store_id"
+TLS_SESSIONS_MAX = 4
 
 BROWSER_SIMPLE = "simple"
 BROWSER_ADVANCED = "advanced"
 ASSETS_FLASH = "flash"
 ASSETS_STORAGE = "storage"
 
-# The adapter is ours and versioned with the component: it talks to whatever /files/* this
-# firmware exposes. Putting it on removable media would let a firmware update move the API
-# while the adapter stayed behind, so it is always compiled in -- roughly 4 kB gzipped.
-# (file in this directory, URL, content type, compress)
-_ADAPTER_ASSETS = (
-    ("file_explorer/adapter.js", "/file-explorer/adapter.js", "text/javascript", True),
-    ("file_explorer/adapter.css", "/file-explorer/adapter.css", "text/css", True),
-)
-
-# The widget itself (cubiclesoft/js-fileexplorer, unmodified) is what asset_source decides
-# about. With asset_source: storage these files are not read at codegen time at all -- they
-# live on the medium and the paths below are just strings -- so a user who does not want ~56 kB
-# of third-party code in the repository does not need it there. Either way the widget is MIT,
-# and its terms are in file_explorer/LICENSE.txt -- upstream ships no LICENSE file, so that
-# copy is the one that travels with the code.
-_WIDGET_ASSETS = (
-    (
-        "file_explorer/file-explorer.js",
-        "/file-explorer/file-explorer.js",
-        "text/javascript",
-        True,
-    ),
-    (
-        "file_explorer/file-explorer.css",
-        "/file-explorer/file-explorer.css",
-        "text/css",
-        True,
-    ),
-    (
-        "file_explorer/fileexplorer_sprites.png",
-        "/file-explorer/fileexplorer_sprites.png",
-        "image/png",
-        False,
-    ),
-    (
-        "file_explorer/fileexplorer_actions.woff",
-        "/file-explorer/fileexplorer_actions.woff",
-        "font/woff",
-        False,
-    ),
-)
 CONF_MAX_DIR_ENTRIES = "max_dir_entries"
 CONF_STORAGE_ID = "storage_id"
 # file_api per-operation access options. Each gates a group of endpoints server-side (a
@@ -186,62 +145,55 @@ def AUTO_LOAD() -> list[str]:
         key in web_server for key in (CONF_FILE_API, CONF_FILE_BROWSER, CONF_RAW_API)
     ):
         auto_load.append("storage")
-    return auto_load
+    return auto_load + _legacy_additions(raw)
+
+
+def _legacy_additions(raw: dict[str, Any]) -> list[str]:
+    web_server = raw.get(DOMAIN)
+    if not isinstance(web_server, dict):
+        web_server = {}
+    wanted = []
+    if CONF_FILE_API in web_server or CONF_FILE_BROWSER in web_server:
+        wanted.append("web_file_api")
+    if CONF_FILE_BROWSER in web_server:
+        wanted.append("web_file_browser")
+    return [name for name in wanted if name not in raw]
+
+
+def own_key(domain: str) -> bool:
+    return domain in (CORE.raw_config or {})
 
 
 web_server_ns = cg.esphome_ns.namespace("web_server")
 WebServer = web_server_ns.class_("WebServer", cg.Component)
-ProgmemStringRef = cg.esphome_ns.class_("ProgmemStringRef")
 
-WebServerFileApi = web_server_ns.class_("WebServerFileApi", cg.Component)
 WebServerRawApi = web_server_ns.class_("WebServerRawApi", cg.Component)
-FileExplorerAssets = web_server_ns.class_("FileExplorerAssets", cg.Component)
+WebScriptTab = web_server_ns.class_("WebScriptTab", cg.Component)
 
-DEFAULT_SORTING_WEIGHT = 50.0
-
-
-@dataclass
-class SortingEntry:
-    address: cg.RawExpression
-    group_id: ID | None
-    weight: float
+sorting_groups = {}
 
 
-@dataclass
-class WebServerData:
-    sorting_entities: list[SortingEntry] = field(default_factory=list)
-    emitted: bool = False
-
-
-_get_data = core_data_accessor(DOMAIN, WebServerData)
-
-
-# (css_url, js_url) filled in for each version when the config leaves them out.
-DEFAULT_URLS = {
-    1: (
-        "https://oi.esphome.io/v1/webserver-v1.min.css",
-        "https://oi.esphome.io/v1/webserver-v1.min.js",
-    ),
-    2: ("", "https://oi.esphome.io/v2/www.js"),
-    3: ("", "https://oi.esphome.io/v3/www.js"),
+# js_url filled in for each version when the config leaves it out; css_url defaults to "".
+DEFAULT_JS_URLS = {
+    2: "https://oi.esphome.io/v2/www.js",
+    3: "https://oi.esphome.io/v3/www.js",
 }
 
 
 def default_url(config: ConfigType) -> ConfigType:
     config = config.copy()
-    css_url, js_url = DEFAULT_URLS[config[CONF_VERSION]]
-    config.setdefault(CONF_CSS_URL, css_url)
-    config.setdefault(CONF_JS_URL, js_url)
+    config.setdefault(CONF_CSS_URL, "")
+    config.setdefault(CONF_JS_URL, DEFAULT_JS_URLS[config[CONF_VERSION]])
     return config
 
 
-def validate_version_deprecated(config: ConfigType) -> ConfigType:
-    if config[CONF_VERSION] == 1:
-        _LOGGER.warning(
-            "Version 1 of 'web_server' is deprecated and will be removed in "
-            "2027.1.0. Please migrate to version 2 (the default) or version 3."
+def validate_version_removed(value: int) -> int:
+    if value == 1:
+        raise cv.Invalid(
+            "Version 1 of 'web_server' was removed in 2027.1.0. "
+            "Use version 2 (the default) or version 3."
         )
-    return config
+    return value
 
 
 def validate_auth_type_deprecated(auth: ConfigType) -> ConfigType:
@@ -254,6 +206,17 @@ def validate_auth_type_deprecated(auth: ConfigType) -> ConfigType:
             "'type: basic' under 'auth:' explicitly; otherwise set 'type: digest' now to "
             "adopt the more secure scheme."
         )
+    return auth
+
+
+def _validate_auth_credentials(auth: ConfigType) -> ConfigType:
+    username = auth[CONF_USERNAME]
+    password = auth[CONF_PASSWORD]
+    if CORE.is_esp32 and not username and not password:
+        return auth
+    for key, value in ((CONF_USERNAME, username), (CONF_PASSWORD, password)):
+        if not value:
+            raise cv.Invalid("length of value must be at least 1", path=[key])
     return auth
 
 
@@ -348,41 +311,28 @@ def _final_validate_sorting(config: ConfigType) -> None:
         )
 
 
-def _final_validate_file_explorer(config: ConfigType) -> None:
-    """The advanced browser serves its assets out of external RAM in both modes.
-
-    There is no variant that trades PSRAM away -- flash and storage differ in where the bytes
-    come from, not in where they are served from -- so psram is required either way. Same shape
-    of check as storage's transfer_buffer, and for the same reason: the option promises
-    something only the hardware can deliver.
-    """
-    browser = config.get(CONF_FILE_BROWSER)
-    if browser is None or browser.get(CONF_VARIANT) != BROWSER_ADVANCED:
-        return
-    full = fv.full_config.get()
-    if "psram" not in full:
-        raise cv.Invalid(
-            f"'{CONF_FILE_BROWSER}: {CONF_VARIANT}: {BROWSER_ADVANCED}' serves its assets from "
-            f"external RAM and needs the 'psram' component configured",
-            path=[CONF_FILE_BROWSER, CONF_VARIANT],
-        )
-    if browser.get(CONF_ASSET_SOURCE) == ASSETS_STORAGE and "storage" not in full:
-        raise cv.Invalid(
-            f"'{CONF_ASSET_SOURCE}: {ASSETS_STORAGE}' needs the 'storage' component to read the "
-            f"assets from",
-            path=[CONF_FILE_BROWSER, CONF_ASSET_SOURCE],
-        )
-
-
 def _consume_web_server_sockets(config: ConfigType) -> ConfigType:
     """Register socket needs for web_server component."""
     # Web server needs typically 5 concurrent client connections
     # (browser opens connections for page resources, SSE event stream, and POST
     # requests for entity control which may linger before closing)
     web_server_base.add_httpd_clients(5, DOMAIN)
-    # Event streams send from the main loop straight to the socket, which would bypass TLS.
+    if CORE.is_esp32 and config.get(CONF_CERT_STORE_ID) is not None:
+        from esphome.components import socket
+
+        socket.consume_sockets(1, "web_server_tls", socket.SocketType.TCP_LISTEN)(config)
+        socket.consume_sockets(2, "web_server_tls", socket.SocketType.UDP)(config)
+        socket.consume_sockets(TLS_SESSIONS_MAX, "web_server_tls")(config)
+    # No event streams with set_ssl_credentials(); the cert_store server has them
     web_server_idf.require_plain_http(DOMAIN)
     return config
+
+
+def _cert_name(value):
+    value = cv.string_strict(value)
+    if value and not all(c.isalnum() or c in "_-" for c in value):
+        raise cv.Invalid("a certificate name of the certificate store: letters, digits, '_' and '-'")
+    return value
 
 
 sorting_group = {
@@ -428,7 +378,9 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(WebServer),
             cv.Optional(CONF_PORT, default=DEFAULT_PORT): cv.port,
-            cv.Optional(CONF_VERSION, default=2): cv.one_of(1, 2, 3, int=True),
+            cv.Optional(CONF_VERSION, default=2): cv.All(
+                cv.int_, validate_version_removed, cv.one_of(2, 3)
+            ),
             cv.Optional(CONF_CSS_URL): cv.string,
             cv.Optional(CONF_CSS_INCLUDE): cv.file_,
             cv.Optional(CONF_JS_URL): cv.string,
@@ -440,11 +392,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_AUTH): cv.All(
                 cv.Schema(
                     {
-                        cv.Required(CONF_USERNAME): cv.All(
-                            cv.string_strict, cv.Length(min=1)
-                        ),
-                        cv.Required(CONF_PASSWORD): cv.sensitive(
-                            cv.All(cv.string_strict, cv.Length(min=1))
+                        cv.Optional(CONF_USERNAME, default=""): cv.string_strict,
+                        cv.Optional(CONF_PASSWORD, default=""): cv.sensitive(
+                            cv.string_strict
                         ),
                         cv.Optional(CONF_TYPE): cv.one_of(
                             AUTH_TYPE_BASIC, AUTH_TYPE_DIGEST, lower=True
@@ -452,6 +402,7 @@ CONFIG_SCHEMA = cv.All(
                     }
                 ),
                 validate_auth_type_deprecated,
+                _validate_auth_credentials,
             ),
             cv.GenerateID(CONF_WEB_SERVER_BASE_ID): cv.use_id(
                 web_server_base.WebServerBase
@@ -459,6 +410,12 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
             cv.Optional(CONF_OTA): cv.boolean,
             cv.Optional(CONF_LOG, default=True): cv.boolean,
+            cv.Optional(CONF_TLS_CERTIFICATE, default=""): cv.All(_cert_name, cv.Length(max=31)),
+            cv.Optional(CONF_TLS_PORT, default=443): cv.port,
+            cv.Optional(CONF_TLS_MAX_SESSIONS, default=TLS_SESSIONS_MAX): cv.int_range(
+                min=1, max=TLS_SESSIONS_MAX
+            ),
+            cv.OnlyWith(CONF_CERT_STORE_ID, "cert_store"): cv.use_id(cert_store.CertStore),
             cv.Optional(CONF_LOCAL): cv.boolean,
             cv.Optional(CONF_COMPRESSION, default="gzip"): cv.one_of("gzip", "br"),
             cv.Optional(CONF_SORTING_GROUPS): cv.ensure_list(sorting_group),
@@ -476,7 +433,7 @@ CONFIG_SCHEMA = cv.All(
                     cv.Optional(CONF_ENABLE_WRITE, default=True): cv.boolean,
                 }
             ),
-            cv.Optional(CONF_FILE_API): cv.Schema(
+            cv.Optional(CONF_FILE_API): (FILE_API_SCHEMA := cv.Schema(
                 {
                     cv.Optional(CONF_STORAGE_ID): cv.use_id(storage.PathStorage),
                     cv.Optional(CONF_MAX_DIR_ENTRIES, default=64): cv.int_range(
@@ -493,12 +450,12 @@ CONFIG_SCHEMA = cv.All(
                     cv.Optional(CONF_ENABLE_UNMOUNT, default=True): cv.boolean,
                     cv.Optional(CONF_ENABLE_FORMAT, default=False): cv.boolean,
                 }
-            ),
+            )),
             # The browser is a module INSIDE the existing v3 page (a card next to <esp-app>),
             # not a separate page; it implies file_api (defaults applied when absent).
             cv.Optional(CONF_FILE_BROWSER): cv.All(
                 lambda value: {} if value is None else value,
-                cv.Schema(
+                FILE_BROWSER_SCHEMA := cv.Schema(
                     {
                         # Compile-time choice: the embedded browser JS contains exactly one
                         # action-button variant — flat uppercase v3 text buttons (default)
@@ -557,8 +514,6 @@ CONFIG_SCHEMA = cv.All(
         ]
     ),
     default_url,
-    validate_version_deprecated,
-    cv.only_when(CONF_LOCAL, CONF_VERSION, 1, negate=True),
     cv.only_when(CONF_SORTING_GROUPS, CONF_VERSION, 3),
     validate_ota,
     validate_private_network_access,
@@ -567,63 +522,29 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def add_sorting_groups(web_server_var: MockObj, config: list[ConfigType]) -> None:
+    for group in config:
+        sorting_groups[group[CONF_ID]] = group[CONF_NAME]
+        group_sorting_weight = group.get(CONF_SORTING_WEIGHT, 50)
+        cg.add(
+            web_server_var.add_sorting_group(
+                hash(group[CONF_ID]), group[CONF_NAME], group_sorting_weight
+            )
+        )
+
+
 async def add_entity_config(entity: MockObj, config: ConfigType) -> None:
-    if (data := _get_data()).emitted:
-        raise EsphomeError(
-            f"{entity} was sorted after the web_server sorting tables were emitted; "
-            "do it from to_code, not a FINAL job"
-        )
-    address = cg.require_static_address(entity, "to be sorted in web_server")
-    data.sorting_entities.append(
-        SortingEntry(
-            cg.RawExpression(address),
-            config.get(CONF_SORTING_GROUP_ID),
-            config.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
-        )
-    )
+    web_server = await cg.get_variable(config[CONF_WEB_SERVER_ID])
+    sorting_weight = config.get(CONF_SORTING_WEIGHT, 50)
+    sorting_group_hash = hash(config.get(CONF_SORTING_GROUP_ID))
 
-
-@coroutine_with_priority(CoroPriority.FINAL)
-async def _emit_sorting_tables(sorting_groups: list[ConfigType]) -> None:
-    """Emit the group and entity sorting tables once every entity has been added."""
-    data = _get_data()
-    data.emitted = True
-    if not sorting_groups and not data.sorting_entities:
-        return
     cg.add_define("USE_WEBSERVER_SORTING")
-    reason = "entities cannot be added at run time"
-    groups = cg.extern_progmem_table(
-        "web_server::SORTING_GROUPS",
-        [
-            cg.ArrayInitializer(
-                ProgmemStringRef.static_("from_lit")(
-                    cg.shared_progmem_string(group[CONF_NAME])
-                ),
-                group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
-            )
-            for group in sorting_groups
-        ],
-        count_define="WEBSERVER_SORTING_GROUP_COUNT",
-        reason=reason,
-        std_array=True,
-    )
-    group_index = {group[CONF_ID]: i for i, group in enumerate(sorting_groups)}
-    cg.extern_progmem_table(
-        "web_server::SORTING_ENTITIES",
-        [
-            cg.ArrayInitializer(
-                entry.address,
-                # sorting_group_id is any int id, so one that is not a group gets none, as before
-                cg.nullptr
-                if (index := group_index.get(entry.group_id)) is None
-                else UnaryOpExpression("&", groups[index]),
-                entry.weight,
-            )
-            for entry in data.sorting_entities
-        ],
-        count_define="WEBSERVER_SORTING_ENTITY_COUNT",
-        reason=reason,
-        std_array=True,
+    cg.add(
+        web_server.add_entity_config(
+            entity,
+            sorting_weight,
+            sorting_group_hash,
+        )
     )
 
 
@@ -640,34 +561,28 @@ def wifi_is_ap_only(wifi_config: ConfigType | None) -> bool:
 def custom_frontend(config: ConfigType) -> bool:
     """The config loads its own interface: a URL other than the default. Includes alone
     still depend on the default hosted script, so they do not count."""
-    css_url, js_url = DEFAULT_URLS[config[CONF_VERSION]]
+    js_url = DEFAULT_JS_URLS[config[CONF_VERSION]]
     return (
-        config.get(CONF_CSS_URL, css_url) != css_url
-        or config.get(CONF_JS_URL, js_url) != js_url
+        config.get(CONF_CSS_URL, "") != "" or config.get(CONF_JS_URL, js_url) != js_url
     )
 
 
 def loads_remote_assets(config: ConfigType) -> bool:
     """The hosted page fetches a URL from another host; empty, relative and data URLs
     are served by the device or inline."""
-    css_url, js_url = DEFAULT_URLS[config[CONF_VERSION]]
+    js_url = DEFAULT_JS_URLS[config[CONF_VERSION]]
     return any(
         url.lower().startswith(("http://", "https://", "//"))
-        for url in (config.get(CONF_CSS_URL, css_url), config.get(CONF_JS_URL, js_url))
+        for url in (config.get(CONF_CSS_URL, ""), config.get(CONF_JS_URL, js_url))
     )
 
 
 def serve_local(config: ConfigType, wifi_config: ConfigType | None) -> bool:
     """Embed the interface for AP only WiFi, which has no internet for the hosted page,
-    unless ``local:`` is set or the config brings its own interface. Version 1 has no
-    local mode."""
+    unless ``local:`` is set or the config brings its own interface."""
     if (local := config.get(CONF_LOCAL)) is not None:
         return local
-    return (
-        config[CONF_VERSION] != 1
-        and wifi_is_ap_only(wifi_config)
-        and not custom_frontend(config)
-    )
+    return wifi_is_ap_only(wifi_config) and not custom_frontend(config)
 
 
 def _captive_portal_configured(full_config: ConfigType) -> bool:
@@ -747,11 +662,7 @@ def _final_validate_ap_mode(config: ConfigType) -> None:
             "'local: true' (which replaces the custom js_url/css_url with the "
             "built-in interface)"
         )
-        if config[CONF_VERSION] == 1:
-            hint = "Migrate to version 2 or 3"
-            if custom_frontend(config):
-                hint += f" and set {local_true}"
-        elif custom_frontend(config):
+        if custom_frontend(config):
             hint = f"Set {local_true}"
         else:
             hint = "Remove 'local: false'"
@@ -767,7 +678,6 @@ def _final_validate(config: ConfigType) -> None:
     # Called one after the other rather than via cv.All: these return None.
     _final_validate_sorting(config)
     _final_validate_ap_mode(config)
-    _final_validate_file_explorer(config)
 
 
 FINAL_VALIDATE_SCHEMA = _final_validate
@@ -799,39 +709,70 @@ def build_index_html(config: ConfigType) -> str:
     html += "<esp-app></esp-app>"
     if config[CONF_VERSION] == 3:
         html += ENTITY_TABLE_WRAP_SCRIPT
-    if (browser := config.get(CONF_FILE_BROWSER)) is not None:
-        if browser.get(CONF_VARIANT) == BROWSER_ADVANCED:
-            # Only the scripts go here. The adapter builds the card and mounts it into the v3
-            # app's shadow root, so both stylesheets have to be linked from INSIDE that card --
-            # document-level <link>s do not cross a shadow boundary. The adapter does that.
-            # text_file_formats is handed to the adapter as a global it reads before running.
-            html += (
-                "<script>window.ESPHFE={textFormats:"
-                + json.dumps(browser[CONF_TEXT_FILE_FORMATS])
-                + ",changePollMs:"
-                + str(int(browser[CONF_CHANGE_POLL_INTERVAL].total_milliseconds))
-                + "}</script>"
-            )
-            html += '<script src="/file-explorer/file-explorer.js"></script>'
-            html += '<script src="/file-explorer/adapter.js"></script>'
-        else:
-            # Injected module renders a "Files" card inside this same page (next to
-            # <esp-app>).
-            html += "<script src=/file_browser.js></script>"
+    if _tabs(config):
+        html += "<script src=/tabs.js></script>"
     if config[CONF_JS_URL]:
         html += f'<script src="{config[CONF_JS_URL]}"></script>'
     html += "</body></html>"
     return html
 
 
+def _tabs(config: ConfigType) -> bool:
+    return config[CONF_VERSION] == 3 and CORE.is_esp32
+
+
+def addition_config(config: ConfigType, domain: str, key: str) -> ConfigType | None:
+    if own_key(domain):
+        return config
+    return CORE.config[DOMAIN].get(key)
+
+
+def final_validate_addition(domain: str, key: str | None = None) -> None:
+    web_server = fv.full_config.get().get(DOMAIN)
+    if web_server is None or web_server[CONF_VERSION] != 3 or not CORE.is_esp32:
+        raise cv.Invalid(f"'{domain}' needs 'web_server' with 'version: 3' on ESP32")
+    if key is not None and own_key(domain) and key in web_server:
+        raise cv.Invalid(
+            f"'{domain}:' and 'web_server: {key}:' configure the same thing; keep one of them"
+        )
+
+
+def tab_schema(class_: Any = WebScriptTab) -> cv.Schema:
+    return cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(class_),
+            cv.GenerateID(CONF_WEB_SERVER_ID): cv.use_id(WebServer),
+        }
+    ).extend(cv.COMPONENT_SCHEMA)
+
+
+def tab_script(tab_id: str, script: str) -> tuple[MockObj, int]:
+    data = gzip.compress(script.encode("utf-8"), mtime=0)
+    name = f"ESPHOME_WEBSERVER_TAB_{tab_id.upper()}_JS"
+    return cg.extern_progmem_array(name, cg.uint8, list(data)), len(data)
+
+
+async def new_script_tab(
+    config: ConfigType, tab_id: str, title: str, order: int, script: str
+) -> MockObj:
+    server = await cg.get_variable(config[CONF_WEB_SERVER_ID])
+    var = cg.new_Pvariable(config[CONF_ID])
+    await cg.register_component(var, config)
+    cg.add(var.set_web_server(server))
+    cg.add(var.set_tab(tab_id, title, f"/tab/{tab_id}.js", order))
+    data, size = tab_script(tab_id, script)
+    cg.add(var.set_script(data, size))
+    return var
+
+
 def add_resource_as_progmem(
     resource_name: str, content: str, compress: bool = True
-) -> None:
+) -> tuple[MockObj, int]:
     """Add a resource to progmem."""
     content_encoded = content.encode("utf-8")
     if compress:
-        content_encoded = gzip.compress(content_encoded)
-    cg.extern_progmem_array(
+        content_encoded = gzip.compress(content_encoded, mtime=0)
+    data = cg.extern_progmem_array(
         f"ESPHOME_WEBSERVER_{resource_name}", cg.uint8, list(content_encoded)
     )
     cg.add_global(
@@ -839,158 +780,65 @@ def add_resource_as_progmem(
             f"constexpr size_t ESPHOME_WEBSERVER_{resource_name}_SIZE = {len(content_encoded)}"
         )
     )
-
-
-def add_bytes_as_progmem(resource_name: str, data: bytes) -> None:
-    """Like add_resource_as_progmem(), for content that is already bytes.
-
-    The widget's sprite sheet and icon font are binary and must not go through a utf-8 encode,
-    and the gzipping is decided per asset rather than for all of them.
-    """
-    bytes_as_int = ", ".join(str(x) for x in data)
-    cg.add_global(
-        cg.RawExpression(
-            f"constexpr uint8_t ESPHOME_WEBSERVER_{resource_name}[{len(data)}] "
-            f"PROGMEM = {{{bytes_as_int}}}"
-        )
-    )
-    cg.add_global(
-        cg.RawExpression(
-            f"constexpr size_t ESPHOME_WEBSERVER_{resource_name}_SIZE = {len(data)}"
-        )
-    )
-
-
-def _asset_symbol(name: str) -> str:
-    return "FE_" + name.replace(".", "_").replace("-", "_").upper()
-
-
-def _flash_row(here: Path, rel: str, url: str, ctype: str, compress: bool) -> str:
-    """Compiles one asset in and returns its table row."""
-    data = (here / rel).read_bytes()
-    if compress:
-        data = gzip.compress(data, 9)
-    symbol = _asset_symbol(Path(rel).name)
-    add_bytes_as_progmem(symbol, data)
-    return (
-        f'{{"{url}", "{ctype}", ESPHOME_WEBSERVER_{symbol}, '
-        f"ESPHOME_WEBSERVER_{symbol}_SIZE, nullptr, "
-        f"{'true' if compress else 'false'}, nullptr, 0}}"
-    )
-
-
-async def _add_file_explorer(config, var, api_var) -> None:
-    """Emits the advanced browser: an asset table plus the component that serves it.
-
-    Serving is always out of PSRAM. asset_source only decides how the widget's bytes get
-    there -- compiled in gzipped and copied at setup(), or read off a PathStorage RAW once
-    it mounts. Either way the browser receives the same widget. The adapter is always
-    compiled in.
-    """
-    browser = config[CONF_FILE_BROWSER]
-    source = browser[CONF_ASSET_SOURCE]
-    base_dir = browser[CONF_ASSET_PATH].rstrip("/")
-    here = Path(__file__).parent
-
-    cg.add_define("USE_WEBSERVER_FILE_EXPLORER")
-
-    if source == ASSETS_STORAGE:
-        # Reading the assets off the medium goes through the worker's stream API (chunked, no
-        # max_blocking_transfer_size ceiling), so the worker has to be compiled in. A path-based
-        # driver normally requests it; asking here as well makes it independent of which driver
-        # the user happened to configure.
-        from esphome.components.storage import request_storage_worker
-
-        request_storage_worker()
-
-    assets_id = ID(f"{var}_file_explorer", is_declaration=True, type=FileExplorerAssets)
-    CORE.component_ids.add(str(assets_id))
-    assets_var = cg.new_Pvariable(assets_id)
-    await cg.register_component(assets_var, {})
-    # The assets are served by the file_api handler, not by a handler of their own -- see
-    # WebServerFileApi::set_file_explorer(). This is the only wire between the two.
-    cg.add(api_var.set_file_explorer(assets_var))
-
-    rows = [_flash_row(here, *entry) for entry in _ADAPTER_ASSETS]
-
-    missing = []
-    for rel, url, ctype, compress in _WIDGET_ASSETS:
-        name = Path(rel).name
-        if source == ASSETS_FLASH:
-            if not (here / rel).is_file():
-                missing.append(name)
-                continue
-            rows.append(_flash_row(here, rel, url, ctype, compress))
-        else:
-            # External storage has room to spare, so the widget files live there RAW -- no
-            # gzip and no .gz suffix -- and are served as-is out of PSRAM. Flash still
-            # compresses itself in, where the KB matter; storage does not bother. The URL, the
-            # on-disk name and the served bytes are all the same plain file.
-            disk = f"{base_dir}/{name}"
-            rows.append(
-                f'{{"{url}", "{ctype}", nullptr, 0, "{disk}", false, nullptr, 0}}'
-            )
-
-    if missing:
-        raise cv.Invalid(
-            f"'{CONF_ASSET_SOURCE}: {ASSETS_FLASH}' compiles the file explorer widget in, but "
-            f"{', '.join(missing)} is not in {here / 'file_explorer'}. Either place the "
-            f"widget files there, or use '{CONF_ASSET_SOURCE}: {ASSETS_STORAGE}' and put them "
-            f"on the medium instead."
-        )
-
-    table = ",\n    ".join(rows)
-    cg.add_global(
-        cg.RawExpression(
-            "static esphome::web_server::FileExplorerAssets::Asset "
-            f"ESPHOME_WEBSERVER_FE_ASSETS[] = {{\n    {table}\n}}"
-        )
-    )
-    cg.add(
-        assets_var.set_assets(
-            cg.RawExpression("ESPHOME_WEBSERVER_FE_ASSETS"), len(rows)
-        )
-    )
+    return data, len(content_encoded)
 
 
 @coroutine_with_priority(CoroPriority.WEB)
 async def to_code(config: ConfigType) -> None:
     paren = await cg.get_variable(config[CONF_WEB_SERVER_BASE_ID])
 
-    var = cg.new_Pvariable(config[CONF_ID], paren)
-    await cg.register_component(var, config)
+    var = await cg.new_component(config, paren)
 
     CORE.register_controller(var)
+    if config[CONF_LOG]:
+        from esphome.components.logger import request_log_listener
 
-    version = config[CONF_VERSION]
+        request_log_listener()
+    else:
+        cg.add(var.set_expose_log(False))
 
-    # Skip the setter when the config matches the C++ initializer (DEFAULT_PORT).
-    if (port := config[CONF_PORT]) != DEFAULT_PORT:
-        cg.add(paren.set_port(port))
+    port = config[CONF_PORT]
+    cg.add(paren.set_port(port))
     cg.add_define("USE_WEBSERVER")
     cg.add_define("USE_WEBSERVER_PORT", port)
     if CORE.is_esp32 or CORE.is_libretiny:
         # The event source builds state documents in a 2 KB stack arena; LibreTiny's main task has 8 KB,
         # ESP8266 and RP2040 only 4 KB
         enable_arena()
-    cg.add_define("USE_WEBSERVER_VERSION", version)
-    if version >= 2:
-        # Don't compress the index HTML as the data sizes are almost the same.
-        add_resource_as_progmem("INDEX_HTML", build_index_html(config), compress=False)
-    else:
-        cg.add(var.set_css_url(config[CONF_CSS_URL]))
-        cg.add(var.set_js_url(config[CONF_JS_URL]))
+    if CORE.is_esp32:
+        cg.add(var.set_tls_certificate(config[CONF_TLS_CERTIFICATE]))
+        cg.add(var.set_tls_port(config[CONF_TLS_PORT]))
+        cg.add(var.set_tls_max_sessions(config[CONF_TLS_MAX_SESSIONS]))
+        if (store := config.get(CONF_CERT_STORE_ID)) is not None:
+            from esphome.components.esp32 import (
+                include_builtin_idf_component,
+                request_tls,
+                require_mbedtls_tls_server,
+            )
+
+            cg.add_define("USE_WEBSERVER_CERT_STORE")
+            cg.add_define("WEB_SERVER_TLS_SESSIONS_MAX", TLS_SESSIONS_MAX)
+            cg.add(var.set_cert_store(await cg.get_variable(store)))
+            include_builtin_idf_component("esp_https_server")
+            require_mbedtls_tls_server()
+            request_tls()
+    cg.add_define("USE_WEBSERVER_VERSION", config[CONF_VERSION])
+    # Don't compress the index HTML as the data sizes are almost the same.
+    index_page = add_resource_as_progmem("INDEX_HTML", build_index_html(config), compress=False)
     # OTA is now handled by the web_server OTA platform
     # The CONF_OTA option is kept to allow explicitly disabling OTA for web_server
     # IMPORTANT: This ONLY affects the web_server component, NOT captive_portal
     # Captive portal will still be able to perform OTA updates even when this is set
     if config.get(CONF_OTA) is False:
         cg.add_define("USE_WEBSERVER_OTA_DISABLED")
-    # expose_log_ is true in C++; only emit the setter to turn it off.
-    if config[CONF_LOG]:
-        request_log_listener()  # Request a log listener slot for web server log streaming
-    else:
-        cg.add(var.set_expose_log(False))
+    if _tabs(config):
+        cg.add_define("USE_WEBSERVER_TABS")
+        strip_js = (Path(__file__).parent / "web_tabs.js").read_text(encoding="utf-8")
+        cg.add(var.set_tabs_script(*tab_script("strip", strip_js)))
+        browser = config.get(CONF_FILE_BROWSER)
+        advanced = browser is not None and browser.get(CONF_VARIANT) == BROWSER_ADVANCED
+        if not advanced and not any(own_key(name) for name in ADDITIONS):
+            cg.add(var.set_tab_strip(False))
     if config[CONF_ENABLE_PRIVATE_NETWORK_ACCESS]:
         cg.add_define("USE_WEBSERVER_PRIVATE_NETWORK_ACCESS")
     allowed_origins = config.get(CONF_ALLOWED_ORIGINS, [])
@@ -1045,6 +893,17 @@ async def to_code(config: ConfigType) -> None:
         cg.add(var.set_include_internal(True))
     if serve_local(config, CORE.config.get(CONF_WIFI)):
         cg.add_define("USE_WEBSERVER_LOCAL")
+        if _tabs(config):
+            header = (Path(__file__).parent / "server_index_v3.h").read_text(encoding="utf-8")
+            start = header.index("{", header.index("#ifdef USE_WEBSERVER_GZIP"))
+            data = bytes(int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]{2}", header[start : header.index("};", start)]))
+            page = gzip.decompress(data).decode("utf-8")
+            end = page.rfind("</body>")
+            page = page[:end] + "<script src=/tabs.js></script>" + page[end:] if end >= 0 else page + "<script src=/tabs.js></script>"
+            cg.add(var.set_index_page(*add_resource_as_progmem("LOCAL_TABS_HTML", page)))
+            cg.add_define("USE_WEBSERVER_LOCAL_TABS")
+    else:
+        cg.add(var.set_index_page(*index_page))
     if serve_captive(config, CORE.config):
         # AP mode: DNS server plus redirect of unknown URLs so phones open the interface
         cg.add_define("USE_WEBSERVER_CAPTIVE")
@@ -1052,67 +911,11 @@ async def to_code(config: ConfigType) -> None:
     if config[CONF_COMPRESSION] == "gzip":
         cg.add_define("USE_WEBSERVER_GZIP")
 
-    CORE.add_job(_emit_sorting_tables, config.get(CONF_SORTING_GROUPS, []))
+    if (sorting_group_config := config.get(CONF_SORTING_GROUPS)) is not None:
+        cg.add_define("USE_WEBSERVER_SORTING")
+        add_sorting_groups(var, sorting_group_config)
 
-    file_api_config = config.get(CONF_FILE_API)
     file_browser = config.get(CONF_FILE_BROWSER) is not None
-    if file_browser and file_api_config is None:
-        # file_browser implies file_api with defaults
-        file_api_config = FILE_API_DEFAULTS
-    if file_api_config is not None:
-        cg.add_define("USE_WEBSERVER_FILE_API")
-        # The registry-level directory-change feed behind /files/changes: fed by the
-        # storage worker and the raw API too, but only worth its RAM when something
-        # serves it — and that something is the file_api.
-        cg.add_define("USE_STORAGE_CHANGE_FEED")
-        # /files/upload uses the same multipart machinery as web_server OTA; without OTA
-        # configured nothing else pulls the parser library in. file_api is validated as
-        # esp-idf-only, so no framework check is needed here.
-        add_idf_component(name="zorxx/multipart-parser", ref="1.0.1")
-        # No YAML-visible id — this instance exists purely to back this web_server's
-        # file_api sub-block. It is a real Component (setup() registers the handler).
-        api_id = ID(f"{var}_file_api", is_declaration=True, type=WebServerFileApi)
-        # register_component() consumes the id from CORE.component_ids — manually created
-        # IDs (no cv.declare_id) must be added there first (same pattern as the storage
-        # worker instantiation).
-        CORE.component_ids.add(str(api_id))
-        api_var = cg.new_Pvariable(api_id)
-        await cg.register_component(api_var, {})
-        cg.add(api_var.set_web_server_base(paren))
-        cg.add(api_var.set_max_dir_entries(file_api_config[CONF_MAX_DIR_ENTRIES]))
-        cg.add(api_var.set_enable_list(file_api_config[CONF_ENABLE_LIST]))
-        cg.add(api_var.set_enable_read(file_api_config[CONF_ENABLE_READ]))
-        cg.add(api_var.set_enable_write(file_api_config[CONF_ENABLE_WRITE]))
-        cg.add(api_var.set_enable_delete(file_api_config[CONF_ENABLE_DELETE]))
-        cg.add(api_var.set_enable_mount(file_api_config[CONF_ENABLE_MOUNT]))
-        cg.add(api_var.set_enable_unmount(file_api_config[CONF_ENABLE_UNMOUNT]))
-        cg.add(api_var.set_enable_format(file_api_config[CONF_ENABLE_FORMAT]))
-        if storage_id := file_api_config.get(CONF_STORAGE_ID):
-            cg.add(api_var.set_scoped_storage(await cg.get_variable(storage_id)))
-        if file_browser and config[CONF_FILE_BROWSER][CONF_VARIANT] == BROWSER_ADVANCED:
-            await _add_file_explorer(config, var, api_var)
-        elif file_browser:
-            cg.add_define("USE_WEBSERVER_FILE_BROWSER")
-            # Two prebuilt variants differing only in action-button rendering; the option
-            # decides at codegen which one is embedded — the other never reaches the build.
-            fb_conf = config[CONF_FILE_BROWSER]
-            js_name = (
-                "file_browser_icons.js"
-                if fb_conf[CONF_ACTIONS_AS_ICONS]
-                else "file_browser.js"
-            )
-            js_path = Path(__file__).parent / js_name
-            with js_path.open(encoding="utf-8") as js_file:
-                js = js_file.read()
-            # Both variants carry the schema default; only a deviation needs the rewrite.
-            poll_ms = int(fb_conf[CONF_CHANGE_POLL_INTERVAL].total_milliseconds)
-            if poll_ms != 5000:
-                js = js.replace(
-                    "const CHANGE_POLL_MS = 5000;",
-                    f"const CHANGE_POLL_MS = {poll_ms};",
-                    1,
-                )
-            add_resource_as_progmem("FILE_BROWSER_JS", js)
 
     raw_api_config = config.get(CONF_RAW_API)
     # A configured device node needs an API to talk to, exactly like file_browser implies
@@ -1144,24 +947,8 @@ async def to_code(config: ConfigType) -> None:
 
 
 def FILTER_SOURCE_FILES() -> list[str]:
-    """Filter out web_server_v1.cpp when version is not 1, and the server on host."""
-    files_to_filter: list[str] = []
-
+    """Filter out the server on host."""
     # The host has no web server; it builds only sse_chunk.cpp, for its unit tests
     if CORE.is_host:
-        files_to_filter.extend(
-            (
-                "event_source.cpp",
-                "list_entities.cpp",
-                "web_server.cpp",
-                "web_server_v1.cpp",
-            )
-        )
-        return files_to_filter
-
-    # web_server_v1.cpp is only needed when version is 1
-    config = CORE.config.get(DOMAIN, {})
-    if config.get(CONF_VERSION, 2) != 1:
-        files_to_filter.append("web_server_v1.cpp")
-
-    return files_to_filter
+        return ["event_source.cpp", "list_entities.cpp", "web_server.cpp"]
+    return []

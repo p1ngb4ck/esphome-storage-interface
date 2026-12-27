@@ -22,7 +22,7 @@ ESPHOME_LOG_TAG(TAG, "web_server");
 
 void AsyncEventSource::handle_request(AsyncWebServerRequest *request, WebServer *ws) {
   // Network context: start the stream and park the session; the main loop does the rest. On an HTTPS server the
-  // ESP-IDF begin() answers 501 and the session is freed unattached.
+  // set_ssl_credentials() call set up, begin() answers 501: session freed.
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,clang-analyzer-cplusplus.NewDeleteLeaks)
   auto *rsp = new AsyncEventSourceResponse(ws);
   rsp->begin(request, SSE_STATUS, SSE_CONTENT_TYPE, SSE_HEADERS, SSE_FIRST_CHUNK);
@@ -115,7 +115,7 @@ void AsyncEventSource::adopt_pending_sessions_main_loop_() {
 }
 // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
 
-void AsyncEventSource::try_send_nodefer(const char *message, size_t message_len, const char *event, uint32_t id,
+void AsyncEventSource::try_send_nodefer(const char *message, size_t message_len, ESPHOME_PGM_P event, uint32_t id,
                                         uint32_t reconnect) {
   for (auto *ses = this->sessions_; ses != nullptr; ses = ses->next_) {
     if (ses->is_connected()) {
@@ -134,8 +134,6 @@ void AsyncEventSource::deferrable_send_state(void *source, message_generator_t *
 
 // Network context only. start_session_main_loop_() sends the greeting and starts the iterator.
 AsyncEventSourceResponse::AsyncEventSourceResponse(WebServer *ws) : web_server_(ws), entities_iterator_(this) {}
-
-void AsyncEventSourceResponse::relist_() { this->entities_iterator_.begin(this->web_server_->include_internal_); }
 static_assert(web_server_base::stream_head_iov_count(SSE_HEADERS_COUNT + WEB_SERVER_DEFAULT_HEADERS_COUNT) <=
                   web_server_base::STREAM_HEAD_MAX_IOV,
               "the event stream head must go out in one write");
@@ -147,7 +145,7 @@ void AsyncEventSourceResponse::start_session_main_loop_() {
   // The tcp send buffer is empty on connect. A refusal is a closing session or a failed tail
   // allocation; nothing retries the greeting, so close and let the client reconnect.
   auto message = ws->get_config_json();
-  if (!this->try_send_nodefer(message.c_str(), message.size(), "ping", millis(), 30000)) {
+  if (!this->try_send_nodefer(message.c_str(), message.size(), ESPHOME_PSTR("ping"), millis(), 30000)) {
     // A stream already closing (its head did not go out whole) is not a failed greeting
     if (!this->is_closing()) {
       ESP_LOGW(TAG, "Config not sent to stream %d", this->log_id());
@@ -156,29 +154,19 @@ void AsyncEventSourceResponse::start_session_main_loop_() {
     return;
   }
 
-#ifdef USE_WEBSERVER_SORTING
-  for (const auto &group : SORTING_GROUPS) {
-    json::JsonBuilder builder;
-    JsonObject root = builder.root();
-    root[ESPHOME_F("name")] = json::linked(group.name);
-    root[ESPHOME_F("sorting_weight")] = group.weight;
-    message = builder.serialize();
-
-    // Groups the socket does not take yet queue in the tail behind the ping. A refusal means the
-    // tail is full or the stream is closing; the remaining groups are not sent. The session stays
-    // up on purpose: partial grouping beats a reconnect loop on a slow link.
-    if (!this->try_send_nodefer(message.c_str(), message.size(), "sorting_group")) {
-      // A stream closing mid-greeting is not a failed send
-      if (!this->is_closing()) {
-        ESP_LOGW(TAG, "Sorting groups not sent to stream %d", this->log_id());
-      }
-      break;
-    }
-  }
-#endif
+  const bool groups_sent = ws->send_sorting_groups(
+      [](void *session, const char *text, size_t length) {
+        return static_cast<AsyncEventSourceResponse *>(session)->try_send_nodefer(text, length,
+                                                                                  ESPHOME_PSTR("sorting_group"));
+      },
+      this);
+  if (!groups_sent && !this->is_closing())
+    ESP_LOGW(TAG, "Sorting groups not sent to stream %d", this->log_id());
 
   this->entities_iterator_.begin(ws->include_internal_);
 }
+
+void AsyncEventSourceResponse::relist_() { this->entities_iterator_.begin(this->web_server_->include_internal_); }
 // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
 
 // helper for allowing only unique entries in the queue
@@ -343,7 +331,7 @@ AsyncEventSourceResponse::JsonPrepareResult AsyncEventSourceResponse::prepare_js
   }
 
   char prefix[PREFIX_BUF_SIZE];
-  const size_t prefix_len = build_chunk_prefix(prefix, sizeof(prefix), "state", 0, 0, true);
+  const size_t prefix_len = build_chunk_prefix(prefix, sizeof(prefix), ESPHOME_PSTR("state"), 0, 0, true);
 
   // Nothing reaches the wire until the complete document and its framing are owned by the caller.
   size_t json_len = 0;
@@ -387,7 +375,7 @@ bool AsyncEventSourceResponse::send_json_(void *source, message_generator_t *gen
   const auto result = this->prepare_json_(source, generator, buffer, &size);
   switch (result) {
     case JsonPrepareResult::JSON_PREPARE_RESULT_BUFFER:
-      return this->try_send_nodefer(buffer, size, "state");
+      return this->try_send_nodefer(buffer, size, ESPHOME_PSTR("state"));
     case JsonPrepareResult::JSON_PREPARE_RESULT_TAIL:
       this->drain_tail_();
       return true;
@@ -427,8 +415,8 @@ bool AsyncEventSourceResponse::drain_if_idle_() {
   return !this->is_closing();
 }
 
-bool AsyncEventSourceResponse::try_send_nodefer(const char *message, size_t message_len, const char *event, uint32_t id,
-                                                uint32_t reconnect) {
+bool AsyncEventSourceResponse::try_send_nodefer(const char *message, size_t message_len, ESPHOME_PGM_P event,
+                                                uint32_t id, uint32_t reconnect) {
   if (!this->drain_if_idle_()) {
     return false;
   }

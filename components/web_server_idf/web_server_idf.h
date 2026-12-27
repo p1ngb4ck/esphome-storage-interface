@@ -179,11 +179,9 @@ class AsyncWebServerRequest {
   std::string arg(const char *name);
   std::string arg(const std::string &name) { return this->arg(name.c_str()); }
 
-#ifdef USE_WEBSERVER_OTA
   /// Called when the request ends, including early returns.
   // NOLINTNEXTLINE(readability-identifier-naming)
   void onDisconnect(std::function<void()> fn) { this->on_disconnect_ = std::move(fn); }
-#endif
 
   /// sess_ctx is reserved for AsyncStreamResponse: the server's close_fn treats any session context as one.
   operator httpd_req_t *() const { return this->req_; }
@@ -204,15 +202,24 @@ class AsyncWebServerRequest {
   optional<std::string> find_query_value_(const char *name) const;
   std::vector<AsyncWebParameter *> params_;
   std::string post_query_;
-#ifdef USE_WEBSERVER_OTA
   std::function<void()> on_disconnect_;
-#endif
   AsyncWebServerRequest(httpd_req_t *req) : req_(req) {}
   AsyncWebServerRequest(httpd_req_t *req, std::string post_query) : req_(req), post_query_(std::move(post_query)) {}
   void init_response_(AsyncWebServerResponse *rsp, int code, const char *content_type);
 };
 
 class AsyncWebHandler;
+
+using SessionSendFn = int (*)(httpd_handle_t hd, int sockfd, const char *buf, size_t buf_len, int flags);
+SessionSendFn session_send_for(httpd_handle_t hd, int sockfd, SessionSendFn plain);
+/// Timeout result of httpd_req_recv(); HTTPS has its own value for it
+bool is_recv_timeout(int received);
+#ifdef USE_WEBSERVER_CERT_STORE
+// AsyncStreamResponse on a session of begin_tls()
+bool tls_can_stream(int fd);
+bool tls_send_head(httpd_handle_t hd, int fd, const struct iovec *iov, int count);
+ssize_t tls_write(int fd, const struct iovec *iov, int count);
+#endif
 
 class AsyncWebServer {
  public:
@@ -229,6 +236,8 @@ class AsyncWebServer {
 
   void begin();
   void end();
+  bool begin_tls(const char *cert, size_t cert_len, const char *key, size_t key_len, uint16_t port, uint8_t sessions);
+  bool tls_running() const { return this->tls_server_ != nullptr; }
 #ifdef USE_WEBSERVER_SSL
   /// PEM certificate and key, not copied; nullptr for plain HTTP. Takes effect at the next begin().
   void set_ssl_credentials(const char *certificate, const char *private_key) {
@@ -244,13 +253,20 @@ class AsyncWebServer {
   }
 
   httpd_handle_t get_server() { return this->server_; }
+  bool add_method(http_method method);
 
  protected:
+  static constexpr uint8_t EXTRA_METHODS_MAX = 12;
+  http_method extra_methods_[EXTRA_METHODS_MAX]{};
+  uint8_t extra_method_count_{0};
+  void register_method_(httpd_handle_t server, http_method method);
   uint16_t port_{};
 #ifdef USE_WEBSERVER_SSL
   uint16_t running_port_{};  // port of the running listener, 0 once httpd frees it
 #endif
   httpd_handle_t server_{};
+  httpd_handle_t tls_server_{};
+  void register_handlers_(httpd_handle_t server);
 #ifdef USE_WEBSERVER_SSL
   const char *ssl_certificate_{nullptr};
   const char *ssl_private_key_{nullptr};
@@ -260,7 +276,9 @@ class AsyncWebServer {
 #endif
   static esp_err_t request_handler(httpd_req_t *r);
   static esp_err_t request_post_handler(httpd_req_t *r);
-  esp_err_t request_handler_(AsyncWebServerRequest *request) const;
+  AsyncWebHandler *pick_handler_(AsyncWebServerRequest *request,
+                                 Callback<void(AsyncWebServerRequest *)> *not_found = nullptr);
+  esp_err_t request_handler_(AsyncWebServerRequest *request);
   static void safe_close_with_shutdown(httpd_handle_t hd, int sockfd);
   esp_err_t handle_raw_body_(httpd_req_t *r, const char *content_type);
 #if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
@@ -299,6 +317,7 @@ class AsyncWebHandler {
   virtual void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {}
   // NOLINTNEXTLINE(readability-identifier-naming)
   virtual bool isRequestHandlerTrivial() const { return true; }
+  virtual const AsyncWebHandler *wrapped() const { return nullptr; }
 };
 
 /// A response that keeps its connection open and is written from the main loop, such as an event stream or
@@ -314,7 +333,7 @@ class AsyncStreamResponse {
   /// Httpd task, once. Sends the status line (for example HTTPD_200), Content-Type, headers, the default headers
   /// and body (a C string or null, sent as is), then makes this object the session context. A chunked response
   /// passes {"Transfer-Encoding", "chunked"} as its first header and frames each chunk itself. On an HTTPS server
-  /// it answers 501 instead and the stream never attaches.
+  /// with set_ssl_credentials() it answers 501 and never attaches.
   void begin(AsyncWebServerRequest *request, const char *status, const char *content_type,
              std::span<const HttpHeader> headers, const char *body = nullptr);
 
@@ -351,7 +370,7 @@ class AsyncStreamResponse {
   void refresh_lru_();
   static void refresh_lru_work(void *arg);
   // httpd closes the socket before it clears the session, so this can still match a closed fd; write() also checks
-  // socket_closed_
+  // SEND_STATE_CLOSED
   bool owns_session_(int fd) const { return fd != 0 && httpd_sess_get_ctx(this->hd_, fd) == this; }
   static void destroy(void *p);
   // Starts the stall clock; once it has run SEND_STALL_TIMEOUT_MS, logs reason and closes. True when it closed.
@@ -363,11 +382,15 @@ class AsyncStreamResponse {
   StallClock stall_;
   uint32_t next_close_attempt_ms_{0};
   uint32_t last_lru_refresh_ms_{0};
+  // SEND_STATE_SENDING while write() checks ownership and sends; SEND_STATE_CLOSED once socket_closing() ran
+  // Word sized: fetch_add and fetch_sub are already linked on ESP32-C2/C3, which have no atomic instructions
+  std::atomic<uint32_t> send_state_{0};
+  static constexpr uint32_t SEND_STATE_CLOSED = 1;
+  static constexpr uint32_t SEND_STATE_SENDING = 2;
   // Set on the main loop before queueing close work, cleared by the HTTPD-task callback when done.
-  std::atomic<bool> close_work_queued_{false};
-  std::atomic<bool> lru_work_queued_{false};
-  // Guarded by the stream send mutex
-  bool socket_closed_{false};
+  // uint8_t, not bool: GCC on Xtensa makes atomic<bool> loads out-of-line calls
+  std::atomic<uint8_t> close_work_queued_{0};
+  std::atomic<uint8_t> lru_work_queued_{0};
   // Main-loop only; the HTTPD task never reads or writes these flags.
   // One byte, so the stream's flags share a word on 32-bit targets
   struct LoopFlags {
